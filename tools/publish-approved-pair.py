@@ -12,32 +12,67 @@ def digest(path):
     with open(path,'rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
 def file_names(commit):
     return {key:f'ArenaV2-{platform}-{commit}.zip' for key,platform in PLATFORMS.items()}
+def sync_dir(path):
+    # Publication is hosted on a POSIX filesystem. Fail closed if durable
+    # directory sync is unavailable, rather than advertise an unpersisted pair.
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+def sync_file(path):
+    with path.open('rb') as f:os.fsync(f.fileno())
+
+def checked_pair(directory, commit, verifier):
+    artifacts={}
+    for key,name in file_names(commit).items():
+        original=directory/name; side=directory/(name+'.sha256')
+        if original.is_symlink() or side.is_symlink() or not original.is_file() or not side.is_file():
+            raise ValueError(f'Missing or unsafe {name} or checksum')
+        code=digest(original)
+        if side.read_text(encoding='ascii').strip()!=f'{code}  {name}':
+            raise ValueError(f'Checksum mismatch {name}')
+        subprocess.run([sys.executable,str(verifier),'verify','--platform',PLATFORMS[key],'--commit',commit,'--output',str(original)],check=True)
+        artifacts[key]={'name':name,'sha256':code,'bytes':original.stat().st_size}
+    return artifacts
+
 def publish(source, root, version, commit, verifier):
     if not VERSION.fullmatch(version) or not SHA.fullmatch(commit):raise ValueError('Invalid version or commit')
     root=root.resolve(); releases=root/'releases'; releases.mkdir(parents=True,exist_ok=True)
+    sync_dir(root)
     target=releases/version
-    if target.exists():raise FileExistsError(f'Immutable release already exists: {version}')
-    files=file_names(commit); artifacts={}
+    expected=checked_pair(source,commit,verifier)
+    names={n for item in expected.values() for n in (item['name'],item['name']+'.sha256')}
     with tempfile.TemporaryDirectory(prefix='.stage-',dir=releases) as tmp:
-        staged=pathlib.Path(tmp)/'release'; staged.mkdir()
-        for key,name in files.items():
-            original=source/name; side=source/(name+'.sha256')
-            if not original.is_file() or not side.is_file():raise ValueError(f'Missing {name} or checksum')
-            code=digest(original)
-            if side.read_text(encoding='ascii').strip()!=f'{code}  {name}':raise ValueError(f'Checksum mismatch {name}')
-            # The game repo's own verifier checks strict manifest, provenance,
-            # every zip member/checksum and prohibits retail game assets.
-            subprocess.run([sys.executable,str(verifier),'verify','--platform',PLATFORMS[key],'--commit',commit,'--output',str(original)],check=True)
-            shutil.copyfile(original,staged/name); shutil.copyfile(side,staged/(name+'.sha256'))
-            if digest(staged/name)!=code:raise ValueError('Copy verification failed')
-            artifacts[key]={'url':f'releases/{version}/{name}','sha256':code,'bytes':(staged/name).stat().st_size}
+        tmp=pathlib.Path(tmp)
+        if target.exists() or target.is_symlink():
+            # Recover an interrupted publish without ever overwriting a version.
+            # The same exact approved pair must exist and pass the game verifier.
+            if target.is_symlink() or not target.is_dir() or {p.name for p in target.iterdir()}!=names:
+                raise FileExistsError(f'Immutable release differs: {version}')
+            actual=checked_pair(target,commit,verifier)
+            if actual!=expected:raise FileExistsError(f'Immutable release differs: {version}')
+            for f in target.iterdir():sync_file(f)
+            sync_dir(target)
+        else:
+            staged=tmp/'release'; staged.mkdir()
+            for name in names:shutil.copyfile(source/name,staged/name)
+            if checked_pair(staged,commit,verifier)!=expected:raise ValueError('Copy verification failed')
+            for f in staged.iterdir():sync_file(f)
+            sync_dir(staged)
+            os.rename(staged,target)
+            sync_dir(tmp)
+        # Persist the installed pair before any manifest reference can survive.
+        sync_dir(releases)
+        artifacts={key:{'url':f"releases/{version}/{item['name']}",'sha256':item['sha256'],'bytes':item['bytes']} for key,item in expected.items()}
         manifest={'schema':1,'status':'ready','version':version,'commit':commit,'published_at':datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00','Z'),'platforms':artifacts}
-        for f in staged.iterdir():
-            with f.open('rb') as h:os.fsync(h.fileno())
-        os.rename(staged,target) # both assets exist before manifest can refer to them
-        pointer=pathlib.Path(tmp)/'current.json'; pointer.write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8')
-        with pointer.open('rb') as f:os.fsync(f.fileno())
-        os.replace(pointer,releases/'current.json') # last, atomically expose the pair
+        pointer=tmp/'current.json'
+        pointer.write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8')
+        sync_file(pointer)
+        sync_dir(tmp)
+        os.replace(pointer,releases/'current.json')
+        sync_dir(releases)
+    # The temporary directory cleanup must not compromise the durable pointer.
+    sync_dir(releases)
     return manifest
 
 def main():
