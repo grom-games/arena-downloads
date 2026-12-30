@@ -1,2 +1,7 @@
-# arena-downloads
-GROM Games Arena V2 — сайт загрузок проверенных клиентов
+# GROM Games — Arena V2 download landing
+
+Private preview: no game downloads have been published. Site assets are `dist/`. The hero `dist/arena-hero.webp` is original generated artwork; the owner-supplied GROMMAN logo is `dist/gromman-logo.png`. Russo One is distributed with its OFL license in `dist/fonts/`. No user data or credentials are stored.
+
+The page fetches `releases/current.json` and enables both links only for a complete verified version. In the eventual download host, run `tools/publish-approved-pair.py --approved-tag arena-vX.Y.Z --version X.Y.Z --commit <40-char-approved-SHA> --root /path/to/served/dist --verifier /path/to/exact-game-checkout/client/scripts/build/arena-release/package-client.py` after the owner has published the approved release. The script reads the named published GitHub release and resolves its tag to exact source, downloads only the approved asset-free pair and their checksums with a read-authorized `gh` account, invokes the official game verifier, copies to a new immutable version folder, synchronizes directory entries on the POSIX download host, and atomically updates the manifest last. If publication stops before the manifest is promoted, retrying the same approved pair re-verifies existing files without replacing them; a mismatched or damaged version is rejected. No public endpoint, schedule or release approval is configured here. Keep previous releases for rollback; never bundle retail game assets. A future approved deployment requires a file host with enough storage, HTTPS, release read credentials in its secret store, and a deployment lock/single publisher. The page itself never needs a GitHub token.
+
+Test: `python3 -B tools/test-publisher.py`; `node --check dist/app.js`.
